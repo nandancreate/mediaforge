@@ -49,6 +49,14 @@ const CRF_PRESETS: Record<string, number> = {
   "Web small · 28": 28,
 };
 
+// Retry a frame image once on load error (transient proxy 502s should not
+// leave the compare curtain permanently broken).
+function retryFrameImg(img: HTMLImageElement, src: string) {
+  if (img.dataset.retry) return;
+  img.dataset.retry = "1";
+  img.src = `${src}${src.includes("?") ? "&" : "?"}retry=${Date.now()}`;
+}
+
 function crfLabel(crf: number): string {
   if (crf <= 19) return "Archive";
   if (crf <= 24) return "Balanced";
@@ -353,6 +361,7 @@ export default function VideoView(
                     alt="Compressed frame"
                     className="absolute inset-0 h-full w-full object-cover"
                     draggable={false}
+                    onError={(e) => retryFrameImg(e.currentTarget, api.frameUrl(result.output_file_id, compareTs))}
                   />
                   <img
                     src={api.frameUrl(info.file_id, compareTs)}
@@ -360,6 +369,7 @@ export default function VideoView(
                     className="absolute inset-0 h-full w-full object-cover"
                     style={{ clipPath: `inset(0 ${100 - curtain}% 0 0)` }}
                     draggable={false}
+                    onError={(e) => retryFrameImg(e.currentTarget, api.frameUrl(info.file_id, compareTs))}
                   />
                   <div
                     className="absolute inset-y-0 w-[2px] bg-signal"
