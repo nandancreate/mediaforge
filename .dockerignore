@@ -1,0 +1,9 @@
+.git
+venv
+node_modules
+frontend
+docs
+tests
+.vercel
+*.md
+__pycache__

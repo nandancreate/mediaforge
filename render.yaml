@@ -1,0 +1,14 @@
+# Render Blueprint — backend (FastAPI + FFmpeg) as a Docker web service.
+# Deploy via: https://render.com/deploy?repo=https://github.com/nandancreate/mediaforge
+# Free plan spins down after ~15 min idle; first request after wake takes ~30-60s.
+services:
+  - type: web
+    name: mediaforge
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"

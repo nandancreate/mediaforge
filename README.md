@@ -84,6 +84,28 @@ python -m uvicorn backend.main:app --port 8000 --host 127.0.0.1
 # → http://127.0.0.1:8000
 ```
 
+### Deploy the backend on Render (permanent public backend)
+
+The frontend can be hosted anywhere static (e.g. Vercel); the transcoding
+backend needs a real server with FFmpeg. [render.yaml](render.yaml) + the
+root [Dockerfile](Dockerfile) define a one-click deployment:
+
+<a href="https://render.com/deploy?repo=https://github.com/nandancreate/mediaforge"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render"></a>
+
+1. Open the button above, sign up/log in to Render (GitHub sign-in is fastest).
+2. Authorize Render to read this repository and confirm the blueprint
+   (service `mediaforge`, Docker runtime, free plan, health check `/api/health`).
+3. Wait for the first deploy to go live, then copy the service URL
+   (`https://mediaforge-xxxx.onrender.com`).
+4. Point the frontend at it: in `frontend/vercel.json` set the `/api/:path*`
+   rewrite destination to `<service-url>/api/:path*` and redeploy the frontend.
+
+Notes: the free plan spins down after ~15 minutes idle (first request then
+takes ~30–60s to wake) and the filesystem is ephemeral — uploads/outputs live
+in temp storage for the session, which is exactly how the app is designed.
+Long encodes keep working while a request is in flight; SSE progress
+reconnects automatically if the proxy drops a stream.
+
 ### Development (hot-reload UI)
 
 ```bash
