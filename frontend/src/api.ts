@@ -2,6 +2,8 @@ import type { EngineInfo, Job, MediaInfo } from "./types";
 
 const API = "/api";
 
+const FINAL_JOB_STATUSES = new Set(["done", "failed", "cancelled"]);
+
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API}${path}`, init);
   if (!res.ok) {
@@ -50,8 +52,18 @@ export function subscribeJob(
   jobId: string,
   onJob: (job: Job) => void,
 ): () => void {
+  let stopped = false;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  const stopPolling = () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
   const es = new EventSource(`${API}/jobs/${jobId}/events`);
   es.onmessage = (ev) => {
+    stopPolling();
     try {
       onJob(JSON.parse(ev.data) as Job);
     } catch {
@@ -59,9 +71,31 @@ export function subscribeJob(
     }
   };
   es.onerror = () => {
-    /* EventSource auto-reconnects; final state also arrives via polling fallback */
+    if (stopped || pollTimer) return;
+    // The SSE connection failed (e.g., the Vercel rewrite proxy dropped
+    // it). EventSource auto-reconnects, but as a safety net fall back to
+    // polling the job so the UI still learns its final state.
+    pollTimer = setInterval(async () => {
+      if (stopped) {
+        stopPolling();
+        return;
+      }
+      try {
+        const res = await fetch(`${API}/jobs/${jobId}`);
+        if (!res.ok) return;
+        const j = (await res.json()) as Job;
+        onJob(j);
+        if (j.status && FINAL_JOB_STATUSES.has(j.status)) stopPolling();
+      } catch {
+        /* transient network error; retry on next tick */
+      }
+    }, 5000);
   };
-  return () => es.close();
+  return () => {
+    stopped = true;
+    stopPolling();
+    es.close();
+  };
 }
 
 export function cancelJob(jobId: string): Promise<Job> {
