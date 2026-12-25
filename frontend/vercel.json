@@ -7,7 +7,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://brings-reuters-realm-explaining.trycloudflare.com/api/:path*"
+      "destination": "https://mediaforge-661f.onrender.com/api/:path*"
     }
   ]
 }
