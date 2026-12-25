@@ -14,7 +14,7 @@ wrapped in a precision instrument UI and powered by local FFmpeg. No uploads, no
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-7.1%2B-007808?style=flat-square&logo=ffmpeg&logoColor=white)
 ![Tests](https://img.shields.io/badge/tests-34%20passing-22C55E?style=flat-square)
 
-**Live demo:** [mediaforge-nu.vercel.app](https://mediaforge-nu.vercel.app) — UI preview only (transcoding needs the local FFmpeg backend; see [Quick start](#quick-start))
+**Live demo:** [mediaforge-nu.vercel.app](https://mediaforge-nu.vercel.app) — fully functional while the maintainer's backend tunnel is online (Vercel frontend → Cloudflare Tunnel → local FastAPI + FFmpeg). When the maintainer's machine is off, the demo shows a banner and the UI remains browsable; run it locally anytime via [Quick start](#quick-start).
 
 ![MediaForge — Video Compressor](docs/images/video.png)
 
