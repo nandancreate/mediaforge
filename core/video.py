@@ -125,8 +125,9 @@ def _video_codec_args(codec: str, hardware: str, mode: str, crf: int,
         is_qsv = False
     if want_av1:
         if "libsvtav1" in encoders:
+            threads = _encoder_threads()
             return ["-c:v", "libsvtav1", "-preset", str(_SVT_PRESETS.get(preset, 4)),
-                    "-threads", str(_encoder_threads()), *rate], True
+                    "-threads", str(threads), "-svtav1-params", f"lp={threads}", *rate], True
         warnings.append("libsvtav1 not available (slow libaom fallback avoided); encoding H.265 instead.")
         want_h265 = True
     enc = "libx265" if want_h265 else "libx264"
