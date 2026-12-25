@@ -1,6 +1,7 @@
 """Video compression via FFmpeg. Pure command-building + target-size math."""
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -22,6 +23,20 @@ HARDWARE = ("Auto", "CPU (libx264/libx265)", "NVIDIA NVENC", "Apple VideoToolbox
 
 # libsvtav1 preset scale is numeric 0 (slowest)..13 (fastest)
 _SVT_PRESETS = {"ultrafast": 10, "superfast": 8, "veryfast": 6, "medium": 4, "slow": 2}
+
+
+def _encoder_threads() -> int:
+    """Thread cap for software encoders.
+
+    Defaults to min(4, CPUs) locally; deployments on small shared instances
+    set MEDIAFORGE_FFMPEG_THREADS=1 (see render.yaml) to keep the API
+    responsive and memory low while an encode saturates the CPU.
+    """
+    raw = os.environ.get("MEDIAFORGE_FFMPEG_THREADS", "").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return max(1, min(4, os.cpu_count() or 2))
 
 
 def resolve_hardware(hardware: str, encoders: set[str]) -> str:
@@ -110,7 +125,8 @@ def _video_codec_args(codec: str, hardware: str, mode: str, crf: int,
         is_qsv = False
     if want_av1:
         if "libsvtav1" in encoders:
-            return ["-c:v", "libsvtav1", "-preset", str(_SVT_PRESETS.get(preset, 4)), *rate], True
+            return ["-c:v", "libsvtav1", "-preset", str(_SVT_PRESETS.get(preset, 4)),
+                    "-threads", str(_encoder_threads()), *rate], True
         warnings.append("libsvtav1 not available (slow libaom fallback avoided); encoding H.265 instead.")
         want_h265 = True
     enc = "libx265" if want_h265 else "libx264"
@@ -118,7 +134,7 @@ def _video_codec_args(codec: str, hardware: str, mode: str, crf: int,
         warnings.append(f"{enc} not available; falling back to libx264.")
         want_h265 = False
         enc = "libx264"
-    args = ["-c:v", enc, "-preset", preset, *rate]
+    args = ["-c:v", enc, "-preset", preset, "-threads", str(_encoder_threads()), *rate]
     if want_h265:
         args += ["-tag:v", "hvc1"]  # QuickTime/Apple compatibility in MP4
     return args, True
@@ -199,7 +215,8 @@ def compress_video(
             base += ["-vf", cmd[i + 1]]
         rate_args = ["-b:v", f"{video_kbps:.0f}k", "-maxrate", f"{video_kbps:.0f}k",
                      "-bufsize", f"{video_kbps * 2:.0f}k"]
-        enc_args = ["-c:v", video_args[1], "-preset", preset, *rate_args]
+        enc_args = ["-c:v", video_args[1], "-preset", preset,
+                    "-threads", str(_encoder_threads()), *rate_args]
         log_prefix = str(out.with_suffix(".passlog"))
 
         def _scaled(lo: float, hi: float):

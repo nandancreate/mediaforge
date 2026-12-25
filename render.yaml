@@ -12,3 +12,5 @@ services:
     envVars:
       - key: PYTHONUNBUFFERED
         value: "1"
+      - key: MEDIAFORGE_FFMPEG_THREADS
+        value: "1"
