@@ -83,11 +83,14 @@ export default function App() {
   const dragDepth = useRef(0);
   const reduceMotion = useReducedMotion();
 
+  const [healthFailed, setHealthFailed] = useState(false);
   const refreshEngine = useCallback(async () => {
     try {
       setEngine(await api.getHealth());
+      setHealthFailed(false);
     } catch {
       setEngine(null);
+      setHealthFailed(true);
     }
   }, []);
 
@@ -450,6 +453,23 @@ export default function App() {
             </div>
           </div>
         </header>
+
+        {healthFailed && (
+          <div className="flex h-8 shrink-0 items-center gap-2 border-b border-line bg-bay px-4 text-[12px] text-sec">
+            <span className="tnum text-signal">DEMO</span>
+            <span>
+              Live UI preview — transcoding needs the local FFmpeg backend.{" "}
+              <a
+                href="https://github.com/nandancreate/mediaforge#quick-start"
+                target="_blank"
+                rel="noreferrer"
+                className="text-tx underline decoration-line2 underline-offset-4 hover:decoration-tx"
+              >
+                Run the full app from GitHub
+              </a>
+            </span>
+          </div>
+        )}
 
         <motion.main
           initial={reduceMotion ? false : { opacity: 0, y: 4 }}

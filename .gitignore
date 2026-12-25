@@ -1,5 +1,7 @@
 venv/
 node_modules/
 frontend/dist/
+.vercel/
+.env.local
 __pycache__/
 *.pyc
