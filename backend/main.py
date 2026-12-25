@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
@@ -293,6 +294,7 @@ async def job_events(job_id: str):
 
     async def stream():
         last = None
+        last_heartbeat = 0.0
         for _ in range(3600 * 4):  # up to ~1h at 0.25s polls
             snap = job.snapshot()
             payload = json.dumps(snap, default=str)
@@ -301,6 +303,12 @@ async def job_events(job_id: str):
                 last = payload
             if snap["status"] in svc.FINAL_STATUSES:
                 break
+            # Heartbeat comment so proxies (Vercel rewrite target) don't kill
+            # the stream while an encode is silent.
+            now = time.monotonic()
+            if now - last_heartbeat >= 15.0:
+                yield ": ping\n\n"
+                last_heartbeat = now
             await asyncio.sleep(0.25)
 
     return StreamingResponse(stream(), media_type="text/event-stream",
