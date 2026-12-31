@@ -18,7 +18,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.ffmpeg_runner import FFmpegError, probe_media, run_ffmpeg
+from core.ffmpeg_runner import FFmpegError, JobCancelled, probe_media, run_ffmpeg
 
 WEIGHTS = {"sharpness": 0.5, "edges": 0.3, "exposure": 0.2}
 IMAGE_FORMATS = ("png", "jpg", "webp")
@@ -88,17 +88,21 @@ def extract_every_n_seconds(
     interval_s: float,
     output_dir: str | Path,
     fmt: str = "jpg",
+    cancel_event=None,
 ) -> list[Path]:
     """Extract one frame every `interval_s` seconds into output_dir."""
     if interval_s <= 0:
         raise ValueError("Interval must be positive.")
     fmt = fmt.lower().lstrip(".")
+    if fmt not in IMAGE_FORMATS:
+        raise ValueError(f"Unsupported image format: {fmt}")
     folder = Path(output_dir)
     folder.mkdir(parents=True, exist_ok=True)
     pattern = str(folder / f"frame_%04d.{fmt}")
     cmd = ["-y", "-i", str(input_path), "-vf", f"fps=1/{interval_s:g}",
            "-q:v", "2", pattern]
-    run_ffmpeg(cmd, total_duration=probe_media(input_path).duration_s)
+    run_ffmpeg(cmd, total_duration=probe_media(input_path).duration_s,
+               cancel_event=cancel_event)
     return sorted(folder.glob(f"frame_*.{fmt}"))
 
 
@@ -120,6 +124,7 @@ def pick_best_frames(
     n_candidates: int = 40,
     top_k: int = 5,
     fmt: str = "jpg",
+    cancel_event=None,
 ) -> list[dict]:
     """Score sampled frames with OpenCV, export the top-k at full resolution.
 
@@ -132,12 +137,13 @@ def pick_best_frames(
     cap = cv2.VideoCapture(str(input_path))
     if not cap.isOpened():
         raise FFmpegError("OpenCV could not open this video.")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
 
     scored: list[FrameScore] = []
     try:
         for ts in sample_timestamps(info.duration_s, n_candidates):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(ts * fps))
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelled("Scan cancelled by user.")
+            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
             ok, frame = cap.read()
             if not ok or frame is None:
                 continue

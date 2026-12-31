@@ -1,18 +1,23 @@
 """File store + background job runner over the core/ engines.
 
-Jobs run on daemon threads; progress/cancel flow through threading.Events and
-small dataclasses so the FastAPI layer can stream snapshots over SSE.
-Original logic stays in core/: this module only adapts I/O and lifecycle.
+Jobs run on a bounded thread pool; progress/cancel flow through
+threading.Events and small dataclasses so the FastAPI layer can stream
+snapshots over SSE. Original logic stays in core/: this module only adapts
+I/O and lifecycle.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -28,7 +33,28 @@ from core.ffmpeg_runner import (
     probe_media,
     run_ffmpeg,
 )
-from backend.services import frame_scorer
+
+
+def _ttl_seconds() -> float:
+    raw = os.environ.get("MEDIAFORGE_TTL_SECONDS")
+    if raw is not None:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return 7200.0
+
+
+def _max_workers() -> int:
+    raw = os.environ.get("MEDIAFORGE_MAX_WORKERS")
+    if raw is not None:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    if os.environ.get("MEDIAFORGE_FFMPEG_THREADS") == "1":
+        return 1
+    return 2
 
 
 class FileStore:
@@ -49,29 +75,49 @@ class FileStore:
 
     @staticmethod
     def _safe_name(name: str) -> str:
-        return Path(name).name.strip() or "upload"
+        cleaned = Path(name).name.strip()
+        for ch in ('"', "\\", "\r", "\n"):
+            cleaned = cleaned.replace(ch, "")
+        return cleaned.strip() or "upload"
 
-    def register(self, path: Path, name: str | None = None) -> str:
-        file_id = uuid.uuid4().hex[:16]
-        with self._lock:
-            self._files[file_id] = {"path": path, "name": name or path.name}
-        return file_id
-
-    def save_upload(self, name: str, data: bytes) -> str:
+    def new_upload_path(self, name: str) -> tuple[Path, str]:
+        self.prune_expired()
         safe = self._safe_name(name)
         dest = self.upload_dir / f"{uuid.uuid4().hex[:8]}_{safe}"
-        dest.write_bytes(data)
-        return self.register(dest, safe)
+        return dest, safe
 
-    def get(self, file_id: str) -> dict:
+    def register(self, path: Path, name: str | None = None,
+                 session_id: str | None = None) -> str:
+        self.prune_expired()
+        file_id = uuid.uuid4().hex[:16]
+        safe = self._safe_name(name or path.name)
+        with self._lock:
+            self._files[file_id] = {
+                "path": path,
+                "name": safe,
+                "session_id": session_id,
+                "created_at": time.monotonic(),
+            }
+        return file_id
+
+    def save_upload(self, name: str, data: bytes,
+                    session_id: str | None = None) -> str:
+        dest, safe = self.new_upload_path(name)
+        dest.write_bytes(data)
+        return self.register(dest, safe, session_id=session_id)
+
+    def get(self, file_id: str, session_id: str | None = None) -> dict:
         with self._lock:
             entry = self._files.get(file_id)
         if entry is None or not Path(entry["path"]).is_file():
             raise KeyError(f"Unknown file_id: {file_id}")
+        owner = entry.get("session_id")
+        if owner is not None and owner != session_id:
+            raise KeyError(f"Unknown file_id: {file_id}")
         return entry
 
-    def path_of(self, file_id: str) -> Path:
-        return Path(self.get(file_id)["path"])
+    def path_of(self, file_id: str, session_id: str | None = None) -> Path:
+        return Path(self.get(file_id, session_id=session_id)["path"])
 
     def jobs_dir(self, job_id: str) -> Path:
         folder = self.output_dir / job_id
@@ -85,11 +131,46 @@ class FileStore:
                 total += p.stat().st_size
         return total
 
-    def clear(self) -> None:
+    def prune_expired(self, ttl_seconds: float | None = None) -> int:
+        ttl = _ttl_seconds() if ttl_seconds is None else ttl_seconds
+        now = time.monotonic()
+        expired_paths: list[Path] = []
         with self._lock:
-            self._files.clear()
-        shutil.rmtree(self.root, ignore_errors=True)
-        self._reset_root()
+            expired_ids = [
+                fid for fid, entry in self._files.items()
+                if now - entry["created_at"] > ttl
+            ]
+            for fid in expired_ids:
+                entry = self._files.pop(fid)
+                expired_paths.append(Path(entry["path"]))
+        for p in expired_paths:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return len(expired_paths)
+
+    def clear(self, session_id: str | None = None) -> None:
+        if session_id is None:
+            with self._lock:
+                self._files.clear()
+            shutil.rmtree(self.root, ignore_errors=True)
+            self._reset_root()
+            return
+        removed_paths: list[Path] = []
+        with self._lock:
+            to_remove = [
+                fid for fid, entry in self._files.items()
+                if entry.get("session_id") == session_id
+            ]
+            for fid in to_remove:
+                entry = self._files.pop(fid)
+                removed_paths.append(Path(entry["path"]))
+        for p in removed_paths:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 STORE = FileStore()
@@ -99,15 +180,17 @@ STORE = FileStore()
 class Job:
     id: str
     kind: str
+    session_id: str | None = None
     status: str = "queued"  # queued | running | done | failed | cancelled
     progress: float | None = None
     speed: float | None = None
     message: str = ""
-    log_tail: list[str] = field(default_factory=list)
+    log_tail: deque[str] = field(default_factory=lambda: deque(maxlen=120))
     result: dict | None = None
     results: list[dict] | None = None  # batch per-file snapshots
     error: str = ""
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    created_at: float = field(default_factory=time.monotonic)
 
     def snapshot(self) -> dict:
         # Manual copy: asdict() would deepcopy the Event's internal lock.
@@ -126,19 +209,51 @@ class Job:
 
     def log(self, line: str) -> None:
         self.log_tail.append(line)
-        if len(self.log_tail) > 120:
-            self.log_tail.pop(0)
 
 
 JOBS: dict[str, Job] = {}
 _JOBS_LOCK = threading.Lock()
+_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_max_workers(), thread_name_prefix="mf-job"
+)
 FINAL_STATUSES = ("done", "failed", "cancelled")
 
 
-def get_job(job_id: str) -> Job:
+def prune_expired_jobs(ttl_seconds: float | None = None) -> int:
+    ttl = _ttl_seconds() if ttl_seconds is None else ttl_seconds
+    now = time.monotonic()
+    with _JOBS_LOCK:
+        expired_ids = [
+            jid for jid, job in JOBS.items()
+            if job.status in FINAL_STATUSES and (now - job.created_at) > ttl
+        ]
+        for jid in expired_ids:
+            JOBS.pop(jid, None)
+    return len(expired_ids)
+
+
+def clear_workspace(session_id: str | None = None) -> int:
+    STORE.clear(session_id=session_id)
+    with _JOBS_LOCK:
+        if session_id is None:
+            for job in JOBS.values():
+                job.cancel_event.set()
+            JOBS.clear()
+        else:
+            to_remove = [
+                jid for jid, job in JOBS.items()
+                if job.session_id == session_id
+            ]
+            for jid in to_remove:
+                job = JOBS.pop(jid)
+                job.cancel_event.set()
+    return STORE.temp_bytes()
+
+
+def get_job(job_id: str, session_id: str | None = None) -> Job:
     with _JOBS_LOCK:
         job = JOBS.get(job_id)
-    if job is None:
+    if job is None or (job.session_id is not None and job.session_id != session_id):
         raise KeyError(f"Unknown job_id: {job_id}")
     return job
 
@@ -153,8 +268,10 @@ def _progress_cb(job: Job, lo: float = 0.0, hi: float = 1.0):
     return _cb
 
 
-def _start_job(kind: str, fn) -> Job:
-    job = Job(id=uuid.uuid4().hex[:16], kind=kind)
+def _start_job(kind: str, fn, session_id: str | None = None) -> Job:
+    STORE.prune_expired()
+    prune_expired_jobs()
+    job = Job(id=uuid.uuid4().hex[:16], kind=kind, session_id=session_id)
     with _JOBS_LOCK:
         JOBS[job.id] = job
 
@@ -176,24 +293,26 @@ def _start_job(kind: str, fn) -> Job:
         finally:
             job.log(f"job {job.id} {job.status}")
 
-    threading.Thread(target=_run, daemon=True, name=f"mf-{kind}-{job.id[:6]}").start()
+    _EXECUTOR.submit(_run)
     return job
 
 
-def media_info_dict(file_id: str) -> dict:
-    path = STORE.path_of(file_id)
+def media_info_dict(file_id: str, session_id: str | None = None) -> dict:
+    entry = STORE.get(file_id, session_id=session_id)
+    path = Path(entry["path"])
     info = probe_media(path)
     data = asdict(info)
     data["path"] = Path(info.path).name
     data["file_id"] = file_id
-    data["name"] = STORE.get(file_id)["name"]
+    data["name"] = entry["name"]
     return data
 
 
 # --- video / audio jobs -------------------------------------------------------
 
-def create_video_job(file_id: str, params: dict) -> Job:
-    src = STORE.path_of(file_id)
+def create_video_job(file_id: str, params: dict,
+                     session_id: str | None = None) -> Job:
+    src = STORE.path_of(file_id, session_id=session_id)
 
     def _fn(job: Job):
         out_dir = STORE.jobs_dir(job.id)
@@ -202,17 +321,18 @@ def create_video_job(file_id: str, params: dict) -> Job:
             src, out_path, progress_cb=_progress_cb(job),
             cancel_event=job.cancel_event, **params)
         job.result = {
-            "output_file_id": STORE.register(out),
+            "output_file_id": STORE.register(out, session_id=session_id),
             "output_name": out.name,
             "warnings": warnings,
             "output_bytes": out.stat().st_size,
         }
 
-    return _start_job("video", _fn)
+    return _start_job("video", _fn, session_id=session_id)
 
 
-def create_audio_job(file_id: str, params: dict) -> Job:
-    src = STORE.path_of(file_id)
+def create_audio_job(file_id: str, params: dict,
+                     session_id: str | None = None) -> Job:
+    src = STORE.path_of(file_id, session_id=session_id)
 
     def _fn(job: Job):
         out_dir = STORE.jobs_dir(job.id)
@@ -223,28 +343,30 @@ def create_audio_job(file_id: str, params: dict) -> Job:
             src, out_path, progress_cb=_progress_cb(job),
             cancel_event=job.cancel_event, **params)
         job.result = {
-            "output_file_id": STORE.register(out),
+            "output_file_id": STORE.register(out, session_id=session_id),
             "output_name": out.name,
             "warnings": [],
             "output_bytes": out.stat().st_size,
         }
 
-    return _start_job("audio", _fn)
+    return _start_job("audio", _fn, session_id=session_id)
 
 
 # --- frames -------------------------------------------------------------------
 
-def create_scan_job(file_id: str, n_candidates: int, fmt: str) -> Job:
-    src = STORE.path_of(file_id)
+def create_scan_job(file_id: str, n_candidates: int, fmt: str,
+                    session_id: str | None = None) -> Job:
+    src = STORE.path_of(file_id, session_id=session_id)
 
     def _fn(job: Job):
         out_dir = STORE.jobs_dir(job.id)
         job.message = "Scoring sampled frames (OpenCV)…"
-        picks = frame_scorer.scan_best_frames(
-            src, out_dir, n_candidates=n_candidates, top_k=6, fmt=fmt)
+        picks = frames_engine.pick_best_frames(
+            src, out_dir, n_candidates=n_candidates, top_k=6, fmt=fmt,
+            cancel_event=job.cancel_event)
         job.result = {
             "candidates": [
-                {"file_id": STORE.register(Path(p["path"])),
+                {"file_id": STORE.register(Path(p["path"]), session_id=session_id),
                  "timestamp_s": p["timestamp_s"], "sharpness": p["sharpness"],
                  "brightness": p["brightness"], "edge_density": p["edge_density"],
                  "score": p["score"]}
@@ -253,68 +375,81 @@ def create_scan_job(file_id: str, n_candidates: int, fmt: str) -> Job:
         }
         job.log(f"scan complete: {len(picks)} candidates")
 
-    return _start_job("frames-scan", _fn)
+    return _start_job("frames-scan", _fn, session_id=session_id)
 
 
-def create_every_job(file_id: str, interval_s: float, fmt: str) -> Job:
-    src = STORE.path_of(file_id)
+def create_every_job(file_id: str, interval_s: float, fmt: str,
+                     session_id: str | None = None) -> Job:
+    src = STORE.path_of(file_id, session_id=session_id)
 
     def _fn(job: Job):
         out_dir = STORE.jobs_dir(job.id)
-        frames = frames_engine.extract_every_n_seconds(src, interval_s, out_dir, fmt)
+        frames = frames_engine.extract_every_n_seconds(
+            src, interval_s, out_dir, fmt, cancel_event=job.cancel_event)
         zip_path = zip_files([str(f) for f in frames], out_dir / "frames.zip")
-        job.result = {"zip_file_id": STORE.register(zip_path),
+        job.result = {"zip_file_id": STORE.register(zip_path, session_id=session_id),
                       "count": len(frames), "output_name": zip_path.name}
         job.log(f"extracted {len(frames)} frames")
 
-    return _start_job("frames-every", _fn)
+    return _start_job("frames-every", _fn, session_id=session_id)
 
 
 def capture_frame_file(file_id: str, timestamp_s: float, fmt: str,
-                       quality: int | None = None) -> str:
-    src = STORE.path_of(file_id)
+                       quality: int | None = None,
+                       session_id: str | None = None) -> str:
+    src = STORE.path_of(file_id, session_id=session_id)
     out_dir = STORE.jobs_dir(uuid.uuid4().hex[:12])
-    out = frame_scorer.capture_frame(src, out_dir / "frame", timestamp_s, fmt, quality)
-    return STORE.register(out)
+    out = frames_engine.extract_frame_at(
+        src, timestamp_s, out_dir / "frame", fmt, quality=quality)
+    return STORE.register(out, session_id=session_id)
 
 
 def frame_at_path(file_id: str, timestamp_s: float, fmt: str,
-                  quality: int | None = None) -> Path:
+                  quality: int | None = None,
+                  session_id: str | None = None) -> Path:
     """Cached single-frame extraction for previews/filmstrip (by content hash)."""
-    src = STORE.path_of(file_id)
+    src = STORE.path_of(file_id, session_id=session_id)
     key = hashlib.sha1(
         f"{file_id}:{timestamp_s:.2f}:{fmt}:{quality}".encode()).hexdigest()[:20]
     out = STORE.cache_dir / f"{key}.{fmt.lower().lstrip('.')}"
     if not out.is_file():
-        frame_scorer.capture_frame(src, out.with_suffix(""), timestamp_s, fmt, quality)
+        frames_engine.extract_frame_at(
+            src, timestamp_s, out.with_suffix(""), fmt, quality=quality)
     return out
 
 
-def strip_frame_ids(file_id: str, count: int, fmt: str) -> list[str]:
-    src = STORE.path_of(file_id)
+def strip_frame_ids(file_id: str, count: int, fmt: str,
+                    session_id: str | None = None) -> list[str]:
+    src = STORE.path_of(file_id, session_id=session_id)
     info = probe_media(src)
     if not info.duration_s:
         return []
     out_dir = STORE.jobs_dir(uuid.uuid4().hex[:12])
     ids = []
-    for ts in frame_scorer.strip_timestamps(info.duration_s, count):
-        out = frame_scorer.capture_frame(src, out_dir / f"strip_{ts:.1f}", ts, fmt)
-        ids.append(STORE.register(out))
+    for ts in frames_engine.sample_timestamps(info.duration_s, count):
+        out = frames_engine.extract_frame_at(
+            src, ts, out_dir / f"strip_{ts:.1f}", fmt)
+        ids.append(STORE.register(out, session_id=session_id))
     return ids
 
 
-def zip_frame_files(file_ids: list[str]) -> str:
-    paths = [STORE.path_of(fid) for fid in file_ids]
+def zip_frame_files(file_ids: list[str],
+                    session_id: str | None = None) -> str:
+    paths = [STORE.path_of(fid, session_id=session_id) for fid in file_ids]
     out_dir = STORE.jobs_dir(uuid.uuid4().hex[:12])
-    return STORE.register(zip_files([str(p) for p in paths], out_dir / "frames.zip"))
+    return STORE.register(
+        zip_files([str(p) for p in paths], out_dir / "frames.zip"),
+        session_id=session_id,
+    )
 
 
 # --- batch --------------------------------------------------------------------
 
-def create_batch_job(file_ids: list[str], profile_name: str, hardware: str) -> Job:
-    srcs = [STORE.path_of(fid) for fid in file_ids]
+def create_batch_job(file_ids: list[str], profile_name: str, hardware: str,
+                     session_id: str | None = None) -> Job:
+    srcs = [STORE.path_of(fid, session_id=session_id) for fid in file_ids]
     # progress callbacks carry server-side paths; map back to original names
-    name_by_basename = {p.name: STORE.get(fid)["name"]
+    name_by_basename = {p.name: STORE.get(fid, session_id=session_id)["name"]
                         for fid, p in zip(file_ids, srcs)}
 
     def _fn(job: Job):
@@ -328,7 +463,7 @@ def create_batch_job(file_ids: list[str], profile_name: str, hardware: str) -> J
         def _status(results):
             job.results = [
                 {**r,
-                 "output_file_id": (STORE.register(Path(r["output"]))
+                 "output_file_id": (STORE.register(Path(r["output"]), session_id=session_id)
                                     if r["status"] == "done" and r["output"] else None)}
                 for r in results
             ]
@@ -342,43 +477,51 @@ def create_batch_job(file_ids: list[str], profile_name: str, hardware: str) -> J
         zip_id = None
         if done_outputs:
             zip_id = STORE.register(
-                zip_files(done_outputs, out_dir / "batch_outputs.zip"))
+                zip_files(done_outputs, out_dir / "batch_outputs.zip"),
+                session_id=session_id,
+            )
         job.result = {"zip_file_id": zip_id, "total": total}
         job.log(f"batch finished: {len(done_outputs)}/{total} done")
 
-    return _start_job("batch", _fn)
+    return _start_job("batch", _fn, session_id=session_id)
 
 
 # --- loudness, sample, engine -------------------------------------------------
 
-def analyze_loudness(file_id: str) -> dict:
+def analyze_loudness(file_id: str, session_id: str | None = None) -> dict:
     """Measured loudness via the shared core analyzer (two-pass source)."""
-    src = STORE.path_of(file_id)
+    src = STORE.path_of(file_id, session_id=session_id)
     measured = audio_engine.analyze_loudness(src)
     return {k: measured[k] for k in
             ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
             if k in measured}
 
 
+_SAMPLE_LOCK = threading.Lock()
 _sample_id: str | None = None
 
 
 def sample_clip() -> str:
     global _sample_id
-    if _sample_id and _sample_id in STORE._files:
+    with _SAMPLE_LOCK:
+        if _sample_id:
+            try:
+                STORE.get(_sample_id, session_id=None)
+                return _sample_id
+            except KeyError:
+                _sample_id = None
+        ffmpeg = find_binary("ffmpeg")
+        if not ffmpeg:
+            raise FFmpegError("ffmpeg not found on PATH.")
+        out_dir = STORE.jobs_dir(uuid.uuid4().hex[:12])
+        dest = out_dir / "sample-clip.mp4"
+        run_ffmpeg(["-y",
+                    "-f", "lavfi", "-i", "testsrc=duration=8:size=1280x720:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(dest)])
+        _sample_id = STORE.register(dest, "sample-clip.mp4", session_id=None)
         return _sample_id
-    ffmpeg = find_binary("ffmpeg")
-    if not ffmpeg:
-        raise FFmpegError("ffmpeg not found on PATH.")
-    out_dir = STORE.jobs_dir(uuid.uuid4().hex[:12])
-    dest = out_dir / "sample-clip.mp4"
-    run_ffmpeg(["-y",
-                "-f", "lavfi", "-i", "testsrc=duration=8:size=1280x720:rate=30",
-                "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(dest)])
-    _sample_id = STORE.register(dest, "sample-clip.mp4")
-    return _sample_id
 
 
 def engine_info() -> dict:

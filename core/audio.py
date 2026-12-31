@@ -24,7 +24,6 @@ FORMATS: dict[str, tuple[str, str]] = {
 }
 LOSSLESS_FORMATS = ("FLAC (lossless)", "WAV (lossless)")
 BITRATES_KBPS = (64, 128, 192, 320)
-LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"  # -16 LUFS, podcast/web standard
 _JSON_RE = re.compile(r"\{.*\}", re.S)
 
 
